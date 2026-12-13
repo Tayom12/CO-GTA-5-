@@ -85,23 +85,23 @@ static void Log(const char*, ...) {}        // logging removed: nothing is writt
 static Effect  g_fx[FX_COUNT] = { {true, 40}, {true, 50}, {true, 50} };
 static const char* kSection[FX_COUNT] = { "Smoothing", "Sway", "HeadBobbing" };
 static const char* kName[FX_COUNT]    = { "Camera Smoothing", "Camera Sway", "Head Bobbing" };
-static const char* kScope[FX_COUNT]   = { "1st+3rd, foot+vehicle", "1st+3rd, foot+vehicle", "1st person, every footstep" };
+static const char* kScope[FX_COUNT]   = { "3rd person, left/right", "1st+3rd, foot+vehicle", "1st person, every footstep" };
 
 static const char* kShakeTypes[] = { "DRUNK_SHAKE", "FAMILY5_DRUG_TRIP_SHAKE",
                                      "ROAD_VIBRATION_SHAKE", "HAND_SHAKE" };
 static const int kShakeCount = (int)(sizeof(kShakeTypes) / sizeof(kShakeTypes[0]));
 
 static int   g_menuKey      = VK_F10;
-static int   g_smoothPitch  = 1;       // also smooth up/down
 static int   g_smoothSprint = 0;       // keep smoothing while sprinting in third person
 static float g_smoothSec   = 0.18f;   // smoothing time constant at 100%
-static float g_fpScale     = 0.6f;    // first person uses this share of it (lag is felt much more there)
 static int   g_fpEffects    = 1;       // smoothing + bobbing in first person (0 = leave first person untouched)
+static int   g_allowPitch = 0;          // 0 = never write up/down (writing it tilts the view on this setup)
 static char  g_swayType[48] = "DRUNK_SHAKE";
 static bool  g_swayTypeChanged = false;
 static float g_swayMaxAmp   = 2.00f;
 static float g_writeEps     = 0.002f;   // smallest camera correction (degrees) that is written to the game
-static float g_bobPitchDeg  = 0.30f;   // dip at every footstep at 100%
+static float g_bobShake     = 0.f;     // step vibration, as a share of the dip
+static float g_bobPitchDeg  = 0.20f;   // dip at every footstep at 100%
 
 static bool  g_menu = false;
 static int   g_sel  = 0;
@@ -119,6 +119,7 @@ static void LoadIni() {
         g_fx[i].on  = GetPrivateProfileIntA(kSection[i], "Enabled", g_fx[i].on, g_iniPath) != 0;
         g_fx[i].pct = std::clamp((int)GetPrivateProfileIntA(kSection[i], "Intensity", g_fx[i].pct, g_iniPath), 0, 100);
     }
+    g_allowPitch = GetPrivateProfileIntA("Tuning", "ExperimentalHeadBob", 0, g_iniPath);
     GetPrivateProfileStringA("Sway", "ShakeType", "DRUNK_SHAKE", g_swayType, 48, g_iniPath);
     bool known = false;
     for (int i = 0; i < kShakeCount; ++i) if (strcmp(g_swayType, kShakeTypes[i]) == 0) known = true;
@@ -130,13 +131,12 @@ static void LoadIni() {
         return (float)atof(buf);
     };
     g_smoothSec    = f("SmoothingSeconds", g_smoothSec);
-    g_fpScale      = f("FirstPersonSmoothingScale", g_fpScale);
     g_fpEffects    = GetPrivateProfileIntA("Tuning", "FirstPersonEffects", 1, g_iniPath);
-    g_smoothPitch  = GetPrivateProfileIntA("Tuning", "SmoothPitch", 1, g_iniPath);
     g_smoothSprint = GetPrivateProfileIntA("Tuning", "SmoothWhileSprinting", 0, g_iniPath);
     g_swayMaxAmp   = f("SwayMaxAmplitude", g_swayMaxAmp);
     g_writeEps     = f("WriteThresholdDegrees", g_writeEps);
     g_bobPitchDeg  = f("BobPitchDegrees", g_bobPitchDeg);
+    g_bobShake     = f("BobVibration", g_bobShake);
 }
 
 static void SaveIni() {
@@ -209,32 +209,30 @@ static float g_time = 0.f;
 struct Foot { int bone; float floorZ; bool lifted, init; };
 static Foot  g_feet[2] = { { 14201, 0, false, false },    // SKEL_L_Foot
                            { 52301, 0, false, false } };  // SKEL_R_Foot
-static float g_bobT = 1.f, g_bobLen = 0.26f, g_bobAmp = 0.f;
+static float g_bobPhase = 0.f, g_bobPend = 0.f, g_bobPeriod = 0.5f, g_sinceStep = 1.f, g_bobAmp = 0.f;
 
-// smoothing: g_lag = how far the shown camera is still behind where your input has put it
+// smoothing (third person, left/right only)
 static bool  g_havePrev = false, g_prevLook = false;
-static float g_prevYaw, g_prevPitch, g_prevCorrY, g_prevCorrP;
-static float g_lagY = 0.f, g_lagP = 0.f;
-static float g_carryYaw, g_carryPitch;
-static float g_prevBobP;
+static float g_prevYaw, g_prevCorrY, g_lagY = 0.f, g_carryYaw = 0.f;
+
+// bobbing (first person only): the resting pitch, and the offset we added to it
+static float g_basePitch = 0.f, g_prevBobP = 0.f;
+static bool  g_bobOwns = false;
+static float g_lookIdle = 1.f, g_bobFade = 0.f, g_bobSmooth = 0.f;   // time since last look input, soft restart, smoothed wave
 
 static void StopSway() { if (g_shaking) { N::ShakeStop(); g_shaking = false; } g_swayAmp = 0.f; }
 
-static bool  g_prevUseRel = false;
 static float g_vehTransit = 0.f, g_noHoldTimer = 0.f;
-static float g_wP = 0.f;                 // pitch we wrote last (the getter may contain the sway shake)
-static bool  g_wValidP = false;
 
 static void ResetSmoothing() {
-    g_lagY = g_lagP = 0.f;
-    g_carryYaw = g_carryPitch = 0.f;
-    g_prevCorrY = g_prevCorrP = 0.f;
-    g_havePrev = g_prevLook = g_wValidP = false;
+    g_lagY = g_carryYaw = g_prevCorrY = 0.f;
+    g_havePrev = g_prevLook = false;
 }
 
 static void ResetAll() {
     ResetSmoothing();
-    g_bobT = 1.f; g_bobAmp = 0.f; g_prevBobP = 0.f;
+    g_bobAmp = 0.f; g_prevBobP = 0.f; g_bobOwns = false; g_bobPend = 0.f; g_sinceStep = 1.f;
+    g_lookIdle = 1.f; g_bobFade = 0.f; g_bobSmooth = 0.f;
     for (auto& f : g_feet) f.init = false;
     g_haveDist = false; g_distRate = 0.f; g_gameFxHold = 0.f; g_shakeMiss = 0; g_vehTransit = 0.f;
     StopSway();
@@ -340,6 +338,7 @@ static void Update() {
     const Effect& bo = g_fx[FX_BOB];
     bool onFoot  = !inVeh && !ragdoll;
     bool bobWant = bo.on && bo.pct > 0 && onFoot && fp && g_fpEffects && !N::Falling(ped) && !aiming && speed > 0.5f && moveInput;
+    g_sinceStep += dt;
     if (onFoot) {
         float rootZ = N::Coords(ped).z;
         for (int i = 0; i < 2; ++i) {
@@ -350,71 +349,70 @@ static void Update() {
             if (z > f.floorZ + 0.05f) f.lifted = true;                // foot is in the air
             else if (f.lifted && z < f.floorZ + 0.025f) {             // ...and has just landed
                 f.lifted = false;
-                if (bobWant && g_bobT >= g_bobLen) { g_bobT = 0.f; g_bobLen = 0.28f - 0.10f * sf; }
+                if (bobWant && g_sinceStep > 0.2f) {
+                    if (g_sinceStep < 0.8f) g_bobPeriod += (g_sinceStep - g_bobPeriod) * 0.5f;   // your real step rhythm
+                    g_sinceStep = 0.f;
+                    float e = -g_bobPhase; if (e < -0.5f) e += 1.f;       // phase 0 = foot on the ground
+                    g_bobPend = e;
+                }
             }
         }
     } else for (auto& f : g_feet) f.init = false;
 
-    g_bobAmp += ((bobWant ? (0.6f + 0.4f * sf) : 0.f) - g_bobAmp) * std::min(1.f, dt * 8.f);
-    float bobP = 0.f;
-    if (g_bobT < g_bobLen) {
-        g_bobT += dt;
-        float w = sinf(PI * std::min(1.f, g_bobT / g_bobLen));        // 0 -> 1 -> 0, never above the resting angle
-        bobP = -w * w * g_bobPitchDeg * (bo.pct / 100.f) * g_bobAmp;
-    }
+    g_bobAmp += ((bobWant ? (0.6f + 0.4f * sf) : 0.f) - g_bobAmp) * std::min(1.f, dt * 5.f);
+    if (g_bobAmp < 0.01f) g_bobAmp = 0.f;
+    // smooth continuous wave, gently pulled into time with the footfalls (never runs backwards)
+    float adj = g_bobPend * std::min(1.f, dt * 10.f);
+    g_bobPend -= std::clamp(adj, -0.3f * dt / g_bobPeriod, 0.3f * dt / g_bobPeriod);
+    g_bobPhase += std::max(0.f, dt / g_bobPeriod + std::clamp(adj, -0.3f * dt / g_bobPeriod, 0.3f * dt / g_bobPeriod));
+    g_bobPhase -= floorf(g_bobPhase);
+    float A    = g_bobPitchDeg * (bo.pct / 100.f) * g_bobAmp;
+    float bobP = -A * (0.5f + 0.5f * cosf(PI2 * g_bobPhase));               // lowest when the foot is down
+    if (g_sinceStep < 0.2f)                                                 // short vibration from the impact
+        bobP += A * g_bobShake * expf(-g_sinceStep / 0.05f) * sinf(PI2 * 12.f * g_sinceStep);
 
-    // ================= smoothing + bob, written to the game camera =================
-    if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || (fp && !g_fpEffects) || g_gameFxHold > 0.f) {
-        ResetSmoothing(); g_prevBobP = 0.f; return;
-    }
+    if (g_cooldown > 0.f) { ResetSmoothing(); g_bobOwns = false; g_prevBobP = 0.f; return; }
 
+    // ================= first person: bob only (pitch) =================
+    if (fp) {
+        ResetSmoothing();
+        // never write the camera while you are looking around: your mouse / stick has it to itself
+        g_lookIdle = lookNow ? 0.f : g_lookIdle + dt;
+        g_bobSmooth += (bobP - g_bobSmooth) * (1.f - expf(-dt / 0.05f));       // rounds off any sharp movement
+        if (g_allowPitch && g_fpEffects && !aiming && g_lookIdle > 0.2f && (fabsf(g_bobSmooth) > 0.001f || g_prevBobP != 0.f)) {
+            g_bobFade = std::min(1.f, g_bobFade + dt * 3.f);                   // ease back in after looking around
+            float off = g_bobSmooth * g_bobFade;
+            if (!g_bobOwns) g_basePitch = N::RelPitch();
+            N::SetRelPitch(std::clamp(g_basePitch + off, -89.f, 89.f));
+            g_prevBobP = off; g_bobOwns = true;
+        } else {
+            if (g_bobOwns && g_prevBobP != 0.f) N::SetRelPitch(std::clamp(N::RelPitch() - g_prevBobP, -89.f, 89.f));  // hand back once
+            g_bobOwns = false; g_prevBobP = 0.f; g_bobFade = 0.f;
+        }
+        return;
+    }
+    g_bobOwns = false; g_prevBobP = 0.f;
+
+    // ================= third person: smoothing only (left/right), pitch is never written =================
     const Effect& sm = g_fx[FX_SMOOTH];
-    bool smoothActive = sm.on && sm.pct > 0 && !aiming && !ragdoll;
-    Vector3 rot = N::CamRot();
-    // in a vehicle the world angle also turns with the vehicle, so measure relative to it
-    if (inVeh != g_prevUseRel) { g_prevUseRel = inVeh; ResetSmoothing(); }
-    float yaw = inVeh ? N::RelHeading() : rot.z, pitch = inVeh ? N::RelPitch() : rot.x;
+    if (inVeh || !sm.on || sm.pct <= 0 || aiming || ragdoll || (sprintTP && !g_smoothSprint) || g_gameFxHold > 0.f) { ResetSmoothing(); return; }
+    float yaw = N::CamRot().z;
 
-    // how far did YOUR input turn the camera last frame = real movement minus what we added ourselves
-    float uY = 0.f, uP = 0.f;
+    float uY = 0.f;                                  // what YOUR input turned last frame
     if (g_havePrev && g_prevLook) {
         uY = Wrap180(yaw - g_prevYaw - g_prevCorrY);
-        uP = pitch - g_prevPitch - g_prevCorrP;
-        if (fabsf(uY) > 30.f || fabsf(uP) > 30.f) {      // look-behind / cut / teleport: don't touch
-            ResetSmoothing(); g_cooldown = 0.5f; g_prevBobP = 0.f; return;
-        }
+        if (fabsf(uY) > 30.f) { ResetSmoothing(); g_cooldown = 0.5f; return; }
     }
+    float tau = powf(sm.pct / 100.f, 1.5f) * g_smoothSec;
+    g_lagY = std::clamp(g_lagY + uY, -25.f, 25.f);
+    float step = g_lagY * (1.f - expf(-dt / (tau + 0.001f)));
+    g_lagY -= step;
 
-    float corrY = 0.f, corrP = 0.f;
-    if (smoothActive) {
-        float kk    = sm.pct / 100.f;
-        float tau   = powf(kk, 1.5f) * g_smoothSec * (fp ? g_fpScale : 1.f);
-        float alpha = 1.f - expf(-dt / (tau + 0.001f));
-        if (!g_smoothPitch) uP = 0.f;
-        g_lagY = std::clamp(g_lagY + uY, -25.f, 25.f);
-        g_lagP = std::clamp(g_lagP + uP, -15.f, 15.f);
-        float stepY = g_lagY * alpha, stepP = g_lagP * alpha;    // one stage: can never overshoot
-        g_lagY -= stepY; g_lagP -= stepP;
-        corrY = stepY - uY; corrP = stepP - uP;
-    } else g_lagY = g_lagP = 0.f;            // aiming: stay exactly where the camera is (no late extra turn)
-
-    corrP += bobP - g_prevBobP;
-    g_prevBobP = bobP;
-
-    float cY = corrY + g_carryYaw, cP = corrP + g_carryPitch;
-    float eps = (bobP != 0.f) ? 0.002f : g_writeEps;
-    bool wy = fabsf(cY) > eps, wp = fabsf(cP) > eps;
+    float cY = step - uY + g_carryYaw;
+    bool wy = fabsf(cY) > g_writeEps;
     if (wy) N::SetRelHeading(Wrap180(N::RelHeading() + cY));
-    if (wp) {
-        float base = (!lookNow && !g_prevLook && g_wValidP) ? g_wP : N::RelPitch();
-        g_wP = std::clamp(base + cP, -89.f, 89.f);
-        N::SetRelPitch(g_wP); g_wValidP = true;
-    } else if (lookNow) g_wValidP = false;
-    g_prevYaw = yaw; g_prevPitch = pitch;
-    g_prevCorrY = wy ? cY : 0.f; g_prevCorrP = wp ? cP : 0.f;
-    g_carryYaw = wy ? 0.f : cY;  g_carryPitch = wp ? 0.f : cP;
-    g_prevLook = lookNow;
-    g_havePrev = true;
+    g_prevYaw = yaw; g_prevCorrY = wy ? cY : 0.f; g_carryYaw = wy ? 0.f : cY;
+    g_prevLook = lookNow; g_havePrev = true;
 }
 
 // ---------------------------------------------------------------- menu
@@ -423,7 +421,7 @@ static void DrawMenu() {
     const float x = 0.02f, y = 0.05f, w = 0.27f, rowH = 0.052f;
     float total = 0.045f + rowH * ROW_COUNT + 0.08f;
     N::DrawRect(x + w / 2, y + total / 2, w, total, 0, 0, 0, 170);
-    N::Text("CAMERA OVERHAUL", x + 0.01f, y + 0.005f, 0.45f, 255, 255, 255);
+    N::Text("CAMERA OVERHAUL v10.7t", x + 0.01f, y + 0.005f, 0.45f, 255, 255, 255);
 
     for (int row = 0; row < ROW_COUNT; ++row) {
         float ry = y + 0.045f + row * rowH;
