@@ -100,7 +100,10 @@ static bool  g_swayTypeChanged = false;
 static float g_swayMaxAmp   = 2.00f;
 static float g_writeEps     = 0.002f;   // smallest camera correction (degrees) that is written to the game
 static float g_bobShake     = 0.f;     // step vibration, as a share of the dip
-static float g_fpScale      = 0.6f;    // first person smoothing, as a share of third person
+static float g_headDeg      = 0.50f;   // left/right head movement per foot at 100% bob
+static int   g_bobWhileLook = 1;       // keep bobbing while you move the mouse
+static float g_headTarget = 0.f, g_headSm = 0.f, g_prevHead = 0.f;
+static float g_fpScale      = 0.25f;   // first person smoothing, as a share of third person
 static float g_bobPitchDeg  = 1.00f;   // dip at every footstep at 100%
 
 static bool  g_menu = false;
@@ -137,6 +140,8 @@ static void LoadIni() {
     g_bobPitchDeg  = f("BobPitchDegrees", g_bobPitchDeg);
     g_bobShake     = f("BobVibration", g_bobShake);
     g_fpScale      = f("FirstPersonSmoothingScale", g_fpScale);
+    g_headDeg      = f("BobHeadTiltDegrees", g_headDeg);
+    g_bobWhileLook = GetPrivateProfileIntA("Tuning", "BobWhileLooking", 1, g_iniPath);
 }
 
 static void SaveIni() {
@@ -354,6 +359,7 @@ static void Update() {
                     g_sinceStep = 0.f;
                     float e = -g_bobPhase; if (e < -0.5f) e += 1.f;       // phase 0 = foot on the ground
                     g_bobPend = e;
+                    g_headTarget = (i == 0 ? 1.f : -1.f) * (0.7f + 0.6f * (rand() % 100) / 100.f);   // left foot = left
                 }
             }
         }
@@ -371,16 +377,19 @@ static void Update() {
     if (g_sinceStep < 0.2f)                                                 // short vibration from the impact
         bobP += A * g_bobShake * expf(-g_sinceStep / 0.05f) * sinf(PI2 * 12.f * g_sinceStep);
 
+    // looking behind: the game owns the camera until the button is released
+    if (N::CtrlNorm(26) > 0.5f || N::CtrlNorm(79) > 0.5f) g_cooldown = std::max(g_cooldown, 0.4f);
     if (g_cooldown > 0.f) { ResetSmoothing(); g_bobOwns = false; g_prevBobP = 0.f; return; }
 
     // ================= first person on foot: the step dip (up/down) =================
     float lookUD = fabsf(N::CtrlNorm(2));
     g_lookIdle = lookUD > 0.02f ? 0.f : g_lookIdle + dt;                     // only up/down input pauses the dip
     g_bobSmooth += (bobP - g_bobSmooth) * (1.f - expf(-dt / 0.04f));
-    if (fp && onFoot && g_fpEffects && !aiming && g_lookIdle > 0.15f && (fabsf(g_bobSmooth) > 0.001f || g_prevBobP != 0.f)) {
+    if (fp && onFoot && g_fpEffects && !aiming && (g_bobWhileLook || g_lookIdle > 0.15f) && (fabsf(g_bobSmooth) > 0.001f || g_prevBobP != 0.f)) {
         g_bobFade = std::min(1.f, g_bobFade + dt * 4.f);
         float off = g_bobSmooth * g_bobFade;
         if (!g_bobOwns) g_basePitch = N::RelPitch();
+        else if (lookUD > 0.02f) g_basePitch = N::RelPitch() - g_prevBobP;     // follow your mouse, keep the dip on top
         N::SetRelPitch(std::clamp(g_basePitch + off, -89.f, 89.f));
         g_prevBobP = off; g_bobOwns = true;
     } else {
@@ -390,8 +399,18 @@ static void Update() {
 
     // ============ smoothing (left/right): third person on foot and in vehicles, first person on foot ============
     const Effect& sm = g_fx[FX_SMOOTH];
+    // small left/right head movement toward the stepping foot (first person on foot)
+    float hWant = (fp && onFoot && g_fpEffects && !aiming) ? g_headTarget * g_headDeg * (bo.pct / 100.f) * g_bobAmp : 0.f;
+    g_headSm += (hWant - g_headSm) * (1.f - expf(-dt / 0.12f));
+    float headD = g_headSm - g_prevHead;
+    g_prevHead = g_headSm;
+
     if ((fp && (inVeh || !g_fpEffects)) || !sm.on || sm.pct <= 0 || aiming || ragdoll ||
-        (sprintTP && !g_smoothSprint) || g_gameFxHold > 0.f) { ResetSmoothing(); return; }
+        (sprintTP && !g_smoothSprint) || g_gameFxHold > 0.f) {
+        ResetSmoothing();
+        if (fabsf(headD) > 0.0001f) N::SetRelHeading(Wrap180(N::RelHeading() + headD));
+        return;
+    }
     // in a vehicle the world angle also turns with the car, so measure relative to the car
     float yaw = inVeh ? N::RelHeading() : N::CamRot().z;
 
@@ -405,7 +424,7 @@ static void Update() {
     float step = g_lagY * (1.f - expf(-dt / (tau + 0.001f)));
     g_lagY -= step;
 
-    float cY = step - uY + g_carryYaw;
+    float cY = step - uY + headD + g_carryYaw;
     bool wy = fabsf(cY) > g_writeEps;
     if (wy) N::SetRelHeading(Wrap180(N::RelHeading() + cY));
     g_prevYaw = yaw; g_prevCorrY = wy ? cY : 0.f; g_carryYaw = wy ? 0.f : cY;
@@ -418,7 +437,7 @@ static void DrawMenu() {
     const float x = 0.02f, y = 0.05f, w = 0.27f, rowH = 0.052f;
     float total = 0.045f + rowH * ROW_COUNT + 0.08f;
     N::DrawRect(x + w / 2, y + total / 2, w, total, 0, 0, 0, 170);
-    N::Text("CAMERA OVERHAUL v10.8t", x + 0.01f, y + 0.005f, 0.45f, 255, 255, 255);
+    N::Text("CAMERA OVERHAUL v10.9t", x + 0.01f, y + 0.005f, 0.45f, 255, 255, 255);
 
     for (int row = 0; row < ROW_COUNT; ++row) {
         float ry = y + 0.045f + row * rowH;
