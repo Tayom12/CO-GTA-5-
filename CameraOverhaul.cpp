@@ -95,6 +95,7 @@ static int   g_menuKey      = VK_F10;
 static int   g_smoothSprint = 0;       // keep smoothing while sprinting in third person
 static float g_smoothSec   = 0.18f;   // smoothing time constant at 100%
 static int   g_fpEffects    = 1;       // smoothing + bobbing in first person (0 = leave first person untouched)
+static int   g_allowPitch = 0;          // 0 = never write up/down (writing it tilts the view on this setup)
 static char  g_swayType[48] = "DRUNK_SHAKE";
 static bool  g_swayTypeChanged = false;
 static float g_swayMaxAmp   = 2.00f;
@@ -118,6 +119,7 @@ static void LoadIni() {
         g_fx[i].on  = GetPrivateProfileIntA(kSection[i], "Enabled", g_fx[i].on, g_iniPath) != 0;
         g_fx[i].pct = std::clamp((int)GetPrivateProfileIntA(kSection[i], "Intensity", g_fx[i].pct, g_iniPath), 0, 100);
     }
+    g_allowPitch = GetPrivateProfileIntA("Tuning", "ExperimentalHeadBob", 0, g_iniPath);
     GetPrivateProfileStringA("Sway", "ShakeType", "DRUNK_SHAKE", g_swayType, 48, g_iniPath);
     bool known = false;
     for (int i = 0; i < kShakeCount; ++i) if (strcmp(g_swayType, kShakeTypes[i]) == 0) known = true;
@@ -377,7 +379,7 @@ static void Update() {
         // never write the camera while you are looking around: your mouse / stick has it to itself
         g_lookIdle = lookNow ? 0.f : g_lookIdle + dt;
         g_bobSmooth += (bobP - g_bobSmooth) * (1.f - expf(-dt / 0.05f));       // rounds off any sharp movement
-        if (g_fpEffects && !aiming && g_lookIdle > 0.2f && (fabsf(g_bobSmooth) > 0.001f || g_prevBobP != 0.f)) {
+        if (g_allowPitch && g_fpEffects && !aiming && g_lookIdle > 0.2f && (fabsf(g_bobSmooth) > 0.001f || g_prevBobP != 0.f)) {
             g_bobFade = std::min(1.f, g_bobFade + dt * 3.f);                   // ease back in after looking around
             float off = g_bobSmooth * g_bobFade;
             if (!g_bobOwns) g_basePitch = N::RelPitch();
@@ -419,7 +421,7 @@ static void DrawMenu() {
     const float x = 0.02f, y = 0.05f, w = 0.27f, rowH = 0.052f;
     float total = 0.045f + rowH * ROW_COUNT + 0.08f;
     N::DrawRect(x + w / 2, y + total / 2, w, total, 0, 0, 0, 170);
-    N::Text("CAMERA OVERHAUL", x + 0.01f, y + 0.005f, 0.45f, 255, 255, 255);
+    N::Text("CAMERA OVERHAUL v5", x + 0.01f, y + 0.005f, 0.45f, 255, 255, 255);
 
     for (int row = 0; row < ROW_COUNT; ++row) {
         float ry = y + 0.045f + row * rowH;
